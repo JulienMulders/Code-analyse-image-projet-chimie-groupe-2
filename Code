@@ -1,0 +1,294 @@
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+import json
+import tkinter as tk
+from tkinter import filedialog
+import platform
+
+#Configuration de la plateforme
+if platform.system() == "Windows":
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except: pass
+#Fonctions pour l'analyse de bandelette
+def compute_red_metric(roi_bgr: np.ndarray, method: str = "r_minus_gb") -> np.ndarray:
+    roi = roi_bgr.astype(np.float32)
+    B, G, R = cv2.split(roi)
+
+    if method == "r":
+        red = R
+    elif method == "r_minus_gb":
+        red = R - 0.5 * (G + B)
+        red = np.clip(red, 0, None)
+    elif method == "hsv_saturation_weighted":
+        hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
+        H, S, V = cv2.split(hsv)
+        dist_to_red = np.minimum(np.abs(H - 0), np.abs(H - 179))
+        score = 1.0 - np.clip(dist_to_red / 30.0, 0, 1)
+        red = score * (S / 255.0) * (V / 255.0) * 255.0
+    else:
+        raise ValueError("Unknown method")
+    return red
+
+def smooth_1d(y: np.ndarray, k: int = 11) -> np.ndarray:
+    if k <= 1: return y
+    if k % 2 == 0: k += 1
+    kernel = np.ones(k, dtype=np.float32) / k
+    return np.convolve(y, kernel, mode="same")
+
+def find_x1_x2(profile: np.ndarray, peak_idx: int, threshold: float):
+    n = len(profile)
+    x1 = None
+    for i in range(peak_idx, -1, -1):
+        if profile[i] < threshold:
+            x1 = i + 1
+            break
+    if x1 is None: x1 = 0
+
+    x2 = None
+    for i in range(peak_idx, n):
+        if profile[i] < threshold:
+            x2 = i - 1
+            break
+    if x2 is None: x2 = n - 1
+
+    if x2 <= x1: return None
+    return x1, x2
+
+def get_lfa_area(img_bgr, bbox, std_multiplier=3.0, red_method="r_minus_gb", smooth_k=11):
+    x, y, w, h = bbox
+    if w == 0 or h == 0: 
+        return 0.0
+
+    roi_bgr = img_bgr[y:y+h, x:x+w].copy()
+    
+    # Calcul du profil
+    red_img = compute_red_metric(roi_bgr, method=red_method)
+    profile = red_img.mean(axis=1)
+    profile_s = smooth_1d(profile, k=smooth_k)
+
+    # Analyse du bruit de fond (moyenne des bords haut/bas de la sélection)
+    n_len = len(profile_s)
+    margin = max(1, int(n_len * 0.15))
+    bg_values = np.concatenate((profile_s[:margin], profile_s[-margin:]))
+    
+    bg_mean = np.mean(bg_values)
+    bg_std = np.std(bg_values)
+    
+    # Seuil statistique (Moyenne + 3x l'écart-type)
+    threshold = bg_mean + (std_multiplier * bg_std)
+
+    # Identification du pic
+    peak_idx = int(np.argmax(profile_s))
+    Im = float(profile_s[peak_idx])
+
+    # Si la ligne est absente (noyée dans le bruit du papier)
+    if Im < threshold:
+        return 0.0
+
+    # Recherche des bords x1 et x2 de la ligne
+    x1x2 = find_x1_x2(profile_s, peak_idx, threshold)
+    if x1x2 is None:
+        return 0.0
+        
+    x1, x2 = x1x2
+
+    # --- BOUCLIER ANTI-CRASH (Empêche les plantages NaN) ---
+    roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    roi_h = roi_gray.shape[0]
+    mask = np.ones_like(roi_gray, dtype=bool)
+    mask[x1:x2+1, :] = False
+
+    if np.all(mask == False):
+        print("\n ERREUR : Le rectangle est trop petit en hauteur. Aire = 0.0")
+        return 0.0
+
+    with np.errstate(invalid='ignore'):
+        white_ref = np.array([np.median(roi_gray[i, mask[i]]) if np.any(mask[i]) else np.nan for i in range(roi_h)], dtype=np.float32)
+    
+    if np.isnan(np.nanmedian(white_ref)): 
+        return 0.0
+        
+    white_ref[np.isnan(white_ref)] = np.nanmedian(white_ref)
+    white_ref = np.clip(white_ref, 1.0, None)
+
+    # Normalisation et intégration
+    profile_norm = profile_s / white_ref
+    x_axis = np.arange(len(profile_s), dtype=np.float32)
+    
+    try:
+        area_norm = float(np.trapezoid(profile_norm[x1:x2+1], x_axis[x1:x2+1]))
+    except AttributeError:
+        area_norm = float(np.trapz(profile_norm[x1:x2+1], x_axis[x1:x2+1]))
+
+    return area_norm
+
+#Géstion de l'intérface et des droites
+
+def select_file(action="open_image"):
+    root = tk.Tk()
+    root.withdraw() 
+    root.attributes('-topmost', True)
+    
+    filename = ""
+    if action == "open_image":
+        filename = filedialog.askopenfilename(
+            title="Sélectionnez la PHOTO",
+            filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.tif *.HEIC")]
+        )
+    elif action == "save_calibration":
+        filename = filedialog.asksaveasfilename(
+            title="Enregistrer la courbe sous...",
+            defaultextension=".json",
+            filetypes=[("Fichiers JSON", "*.json")]
+        )
+    elif action == "load_calibration":
+        filename = filedialog.askopenfilename(
+            title="Choisissez la courbe .json",
+            filetypes=[("Fichiers JSON", "*.json")]
+        )
+    root.destroy()
+    return filename
+
+def resoudre_concentration(coeffs, intensite_cible):
+    if len(coeffs) == 2:
+        a, b = coeffs
+        if a == 0: return 0
+        return (intensite_cible - b) / a
+
+    elif len(coeffs) == 3:
+        a, b, c = coeffs
+        c_new = c - intensite_cible
+        delta = b**2 - 4*a*c_new
+        
+        if delta < 0: return 0
+        
+        x1 = (-b + np.sqrt(delta)) / (2*a)
+        x2 = (-b - np.sqrt(delta)) / (2*a)
+        
+        if x1 >= 0 and x2 < 0: return x1
+        if x2 >= 0 and x1 < 0: return x2
+        if x1 >= 0 and x2 >= 0: return min(x1, x2)
+        return 0
+    
+    return 0
+
+def mode_calibration():
+    print("\n Création de la courbe de calibration")
+    
+    image_path = select_file("open_image")
+    if not image_path: return print("Annulé.")
+
+    image = cv2.imread(image_path)
+    if image is None: return print("Erreur lecture image.")
+
+    vals = input("Entrez les concentrations d'anticorps (espacées par un espace) : ")
+    try:
+        concentrations = [float(x) for x in vals.split()]
+    except: return print("Erreur de format. Entrez uniquement des chiffres.")
+
+    intensites = []
+    img_display = image.copy()
+
+    for conc in concentrations:
+        print(f"Dessinez un rectangle incluant la ligne de test pour la concentration {conc}")
+        bbox = cv2.selectROI("Calibration", img_display, showCrosshair=True)
+        cv2.destroyWindow("Calibration")
+        cv2.waitKey(1)
+        
+        if bbox[2] == 0: return print("Annulé.")
+        
+        area = get_lfa_area(image, bbox)
+        intensites.append(area)
+        
+        # Feedback visuel du rectangle sur l'image
+        x, y, w, h = bbox
+        cv2.rectangle(img_display, (x, y), (x+w, y+h), (0, 255, 0), 2)
+        print(f"   Aire intégrée mesurée : {area:.3f}")
+
+    cv2.destroyAllWindows()
+
+    # REGRESSION : On force une droite (degré 1)
+    degre = 1 
+    coeffs = np.polyfit(concentrations, intensites, degre)
+    
+    print("Sauvegarder la courbe sous...")
+    save_path = select_file("save_calibration")
+    
+    if save_path:
+        data = {"coeffs": coeffs.tolist(), "points_x": concentrations, "points_y": intensites}
+        with open(save_path, 'w') as f: 
+            json.dump(data, f)
+        print(f"Courbe sauvegardée avec succès.")
+        
+        plt.figure("Courbe de Calibration")
+        plt.scatter(concentrations, intensites, color='red', label="Points mesurés")
+        x_s = np.linspace(min(concentrations), max(concentrations), 100)
+        plt.plot(x_s, np.polyval(coeffs, x_s), 'b-', label=f"Régression (deg {degre})")
+        plt.xlabel("Concentration")
+        plt.ylabel("Aire intégrée (Intensité)")
+        plt.legend()
+        plt.grid(True)
+        plt.show()
+    else:
+        print("Sauvegarde annulée.")
+
+def mode_mesure():
+    print("\n=== MODE MESURE ===")
+    
+    print("Chargez le fichier de calibration (.json)")
+    json_path = select_file("load_calibration")
+    if not json_path: return print("Annulé.")
+    
+    with open(json_path, 'r') as f: calib = json.load(f)
+    coeffs = calib['coeffs']
+
+    print("Chargez l'image de la bandelette à tester")
+    image_path = select_file("open_image")
+    if not image_path: return
+
+    image = cv2.imread(image_path)
+    if image is None: return print("Erreur lecture image.")
+
+    print("Dessinez un rectangle incluant la ligne de test")
+    bbox = cv2.selectROI("Mesure", image, showCrosshair=True)
+    cv2.destroyAllWindows()
+    cv2.waitKey(1)
+    if bbox[2] == 0: return
+
+    area = get_lfa_area(image, bbox)
+    
+    concentration = resoudre_concentration(coeffs, area)
+    print(f" Aire mesurée  : {area:.3f}")
+    print(f" CONCENTRATION : {concentration:.2f}")
+
+    plt.figure("Résultat de l'analyse")
+    x_c = calib['points_x']
+    max_x = max(x_c) if len(x_c) > 0 else concentration
+    x_range = np.linspace(0, max(max_x, concentration)*1.1, 100)
+    
+    plt.plot(x_range, np.polyval(coeffs, x_range), 'b-', label="Courbe d'étalonnage")
+    plt.scatter(x_c, calib['points_y'], c='red', alpha=0.3, label="Points d'étalonnage")
+    plt.scatter([concentration], [area], c='green', s=200, marker='*', label="Échantillon inconnu")
+    plt.title(f"Concentration estimée : {concentration:.2f}")
+    plt.xlabel("Concentration")
+    plt.ylabel("Aire intégrée")
+    plt.legend()
+    plt.grid(True)
+    plt.show()
+
+#Menu principal (choix utilisateur)
+
+if __name__ == "__main__":
+    while True:
+        print("\n OUTIL DE QUANTIFICATION LFA")
+        print("1. Calibrer (Créer une nouvelle courbe d'étalonnage)")
+        print("2. Mesurer (Analyser un échantillon inconnu)")
+        print("3. Quitter")
+        c = input("Votre choix : ")
+        if c == '1': mode_calibration()
+        elif c == '2': mode_mesure()
+        elif c == '3': break
+        else: print("Choix invalide.")
